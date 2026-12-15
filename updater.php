@@ -1,6 +1,6 @@
 <?php
 /**
- * Universal Updater Drop-In (UUPD) 2.1 for Plugins & Themes
+ * Universal Updater Drop-In (UUPD) 2.2 for Plugins & Themes
  * =========================================================
  *
  * A lightweight, self-contained WordPress updater supporting both
@@ -27,6 +27,38 @@
  *
  * Safe to include multiple times, as long as namespace/class naming is isolated
  * when bundling separate copies.
+ *
+ * ───────────────────────── V2.2: Optional Header-Based License Authentication ────
+ *
+ * Version 2.2.0 is NON-BREAKING for existing V2.0/V2.1 integrations.
+ * The default `license_key_transport` is `query`: the existing `key=...`
+ * metadata query parameter remains unchanged unless explicitly opted in.
+ * No changes are needed to UUPD_License_UI or its activate/check/deactivate
+ * POST requests. GitHub Releases mode is unaffected.
+ *
+ * To opt into header authentication for dynamic JSON metadata requests:
+ *
+ *   'license_key_transport' => 'header',
+ *
+ * UUPD then sends the already-resolved updater config `key` as:
+ *
+ *   Authorization: Bearer <license key>
+ *
+ * It removes `key` from the metadata URL, including values added by
+ * `uupd/request_params` or `uupd/remote_url` filters. Existing
+ * `uupd/request_headers` filters can still modify the outgoing headers.
+ * Static .json metadata URLs are unchanged (no key is added automatically).
+ * The remote server must support Authorization: Bearer for this opt-in mode.
+ *
+ * Override transport through the normal scoped filter hierarchy:
+ *   uupd/license_key_transport
+ *   uupd/license_key_transport/<vendor>
+ *   uupd/license_key_transport/<vendor>/<slug>
+ *
+ * Supported values: `query` (default, legacy) and `header` (opt-in).
+ * Metadata URL logging redacts the query key in either mode.
+ * Note: The server should avoid recording bearer tokens in logs and return
+ * private, non-cacheable responses for license-specific metadata.
  *
  * ───────────────────────── Compatibility / Upgrade Notes ─────────────────────
  *
@@ -140,6 +172,7 @@
  *   screenshots        Optional screenshots array
  *   screenshot         Optional single screenshot URL
  *   signed_updates     Optional bool. Verify signed metadata + package SHA-256. Default false.
+ *   license_key_transport  query (default, backward compatible) | header (Bearer).
  *   signing_public_key Optional Ed25519 public key (base64, hex, or raw 32-byte key).
  *   signing_key_id     Optional expected key identifier for safe key rotation.
  *
@@ -225,6 +258,9 @@
  *   uupd/request_params
  *   uupd/request_params/<vendor>
  *   uupd/request_params/<vendor>/<slug>
+ *   uupd/license_key_transport
+ *   uupd/license_key_transport/<vendor>
+ *   uupd/license_key_transport/<vendor>/<slug>
  *   uupd/request_headers
  *   uupd/request_headers/<vendor>
  *   uupd/request_headers/<vendor>/<slug>
@@ -407,7 +443,7 @@ if ( ! class_exists( __NAMESPACE__ . '\UUPD_Updater_V2' ) ) {
 
 	class UUPD_Updater_V2 {
 
-		const VERSION = '2.1.0';
+		const VERSION = '2.2.0';
 
 		/** @var array Configuration settings */
 		private $config;
@@ -504,6 +540,7 @@ if ( ! class_exists( __NAMESPACE__ . '\UUPD_Updater_V2' ) ) {
 		 *   @type string $name             Human-readable name.
 		 *   @type string $version          Current version.
 		 *   @type string $key              Secret/auth key for JSON metadata requests.
+			 *   @type string $license_key_transport  query (default) or header (Bearer).
 		 *   @type string $server           Base URL, JSON metadata URL, or GitHub repo root URL.
 		 *   @type string $plugin_file      Optional plugin_basename(__FILE__) for plugins.
 		 *   @type bool   $allow_prerelease Optional whether prerelease versions are allowed.
@@ -562,6 +599,15 @@ if ( ! class_exists( __NAMESPACE__ . '\UUPD_Updater_V2' ) ) {
 				$config['vendor'],
 				$config['slug']
 			);
+
+			// V2.2 authentication transport is opt-in. Legacy query-string requests remain the default.
+			$transport = self::apply_filters_scoped(
+				'uupd/license_key_transport',
+				$config['license_key_transport'] ?? 'query',
+				$config['vendor'],
+				$config['slug']
+			);
+			$config['license_key_transport'] = ( $transport === 'header' ) ? 'header' : 'query';
 
 			// 2.1 signed updates are strictly opt-in. When disabled, the legacy path is unchanged.
 			$config['signed_updates'] = ! empty( $config['signed_updates'] );
@@ -844,6 +890,8 @@ if ( ! class_exists( __NAMESPACE__ . '\UUPD_Updater_V2' ) ) {
 				return;
 			}
 
+			$header_license_auth = ( ( $c['license_key_transport'] ?? 'query' ) === 'header' );
+
 			$is_json = self::ends_with( $c['server'], '.json' );
 
 			if ( $is_json ) {
@@ -875,15 +923,26 @@ if ( ! class_exists( __NAMESPACE__ . '\UUPD_Updater_V2' ) ) {
 				$request_params = self::apply_filters_scoped( 'uupd/request_params', $request_params, $vendor, $slug_plain );
 				$request_params = is_array( $request_params ) ? $request_params : [];
 
+				// Header mode must not leak `key` through a scoped query-parameter filter.
+				if ( $header_license_auth ) {
+					unset( $request_params['key'] );
+				}
+
 				$url = add_query_arg( $request_params, untrailingslashit( $c['server'] ) );
 			}
 
 			// Keep remote_url as the final URL-level escape hatch for backwards compatibility.
 			$url = self::apply_filters_scoped( 'uupd/remote_url', $url, $vendor, $slug_plain );
 
+			// This runs after URL filters too: no legacy `key` may remain in header mode.
+			if ( $header_license_auth && ! $is_json ) {
+				$url = remove_query_arg( 'key', $url );
+			}
+
 			$failure_cache_key = $this->get_metadata_cache_key() . '_error';
 
-			$this->log( " Fetching metadata: {$url}" );
+			// Do not put license keys into our debug log even in legacy query mode.
+			$this->log( ' Fetching metadata: ' . remove_query_arg( 'key', $url ) );
 			do_action( 'uupd/before_fetch_remote', $vendor, $slug_plain, $c );
 			do_action( "uupd/before_fetch_remote/{$vendor}/{$slug_plain}", $c );
 			$this->log( "→ Triggered action: uupd/before_fetch_remote for '{$slug_plain}'" );
@@ -891,6 +950,12 @@ if ( ! class_exists( __NAMESPACE__ . '\UUPD_Updater_V2' ) ) {
 			$request_headers = [
 				'Accept' => 'application/json',
 			];
+
+			// Only dynamic metadata requests use automatic license-key authentication.
+			// The license UI already injects the active resolved key into config['key'].
+			if ( $header_license_auth && ! $is_json && ! empty( $c['key'] ) ) {
+				$request_headers['Authorization'] = 'Bearer ' . (string) $c['key'];
+			}
 
 			/**
 			 * Allow integrations to add or override metadata request headers.
